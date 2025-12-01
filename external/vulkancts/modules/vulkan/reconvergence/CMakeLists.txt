@@ -4,11 +4,16 @@ include_directories(
     ../amber
 	)
 
+# set(DEQP_VK_RECONVERGENCE_SRCS
+# 	vktReconvergenceTests.cpp
+# 	vktReconvergenceTests.hpp
+#     vktReconvergenceTerminateInvocationTests.cpp
+#     vktReconvergenceTerminateInvocationTests.hpp
+# 	)
+
 set(DEQP_VK_RECONVERGENCE_SRCS
-	vktReconvergenceTests.cpp
-	vktReconvergenceTests.hpp
-    vktReconvergenceTerminateInvocationTests.cpp
-    vktReconvergenceTerminateInvocationTests.hpp
+	vktReconvergenceTestsHLSL.cpp
+	vktReconvergenceTestsHLSL.hpp
 	)
 
 set(DEQP_VK_RECONVERGENCE_LIBS
