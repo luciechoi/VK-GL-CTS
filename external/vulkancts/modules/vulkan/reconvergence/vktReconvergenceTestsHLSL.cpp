@@ -83,10 +83,6 @@ typedef std::bitset<MAX_INVOCATIONS_ALL_TESTS> bitset_inv_t;
 
 typedef enum
 {
-    TT_SUCF_ELECT,  // subgroup_uniform_control_flow using elect (subgroup_basic)
-    TT_SUCF_BALLOT, // subgroup_uniform_control_flow using ballot (subgroup_ballot)
-    TT_WUCF_ELECT,  // workgroup uniform control flow using elect (subgroup_basic)
-    TT_WUCF_BALLOT, // workgroup uniform control flow using ballot (subgroup_ballot)
     TT_MAXIMAL,     // maximal reconvergence
 } TestType;
 
@@ -102,24 +98,6 @@ struct CaseDef
     // In the case of fragment shader these sizes would define framebuffer dimensions.
     uint32_t sizeX;
     uint32_t sizeY;
-
-    bool isWUCF() const
-    {
-        return testType == TT_WUCF_ELECT || testType == TT_WUCF_BALLOT;
-    }
-    bool isSUCF() const
-    {
-        return testType == TT_SUCF_ELECT || testType == TT_SUCF_BALLOT;
-    }
-    bool isUCF() const
-    {
-        return isWUCF() || isSUCF();
-    }
-    bool isElect() const
-    {
-        return testType == TT_WUCF_ELECT || testType == TT_SUCF_ELECT;
-    }
-
     bool verify() const
     {
         return (sizeX * sizeY) <= MAX_INVOCATIONS_ALL_TESTS;
@@ -687,7 +665,7 @@ typedef enum
     OP_STORE,
 
     // if ((1ULL << gl_SubgroupInvocationID) & mask).
-    // Special case if mask = ~0ULL, converted into "if (inputA.a[idx] == idx)"
+    // Special case if mask = ~0ULL, converted into "if (inputA[idx] == idx)"
     OP_IF_MASK,
     OP_ELSE_MASK,
     OP_ENDIF,
@@ -696,7 +674,7 @@ typedef enum
     OP_IF_LOOPCOUNT,
     OP_ELSE_LOOPCOUNT,
 
-    // if (gl_LocalInvocationIndex >= inputA.a[N]) (where N is most nested loop counter)
+    // if (gl_LocalInvocationIndex >= inputA[N]) (where N is most nested loop counter)
     OP_IF_LOCAL_INVOCATION_INDEX,
     OP_ELSE_LOCAL_INVOCATION_INDEX,
 
@@ -1154,7 +1132,7 @@ public:
     }
 
     // Generate switch on a uniform value:
-    // switch (inputA.a[r]) {
+    // switch (inputA[r]) {
     // case r+1: ... break; // should not execute
     // case r:   ... break; // should branch uniformly
     // case r+2: ... break; // should not execute
@@ -1376,13 +1354,6 @@ public:
                         }
                         // fallthrough
                     case 2:
-                        if (caseDef.testType != TT_MAXIMAL)
-                        {
-                            // multicase doesn't have fully-defined behavior for MAXIMAL tests,
-                            // but does for SUCF tests
-                            genSwitchMulticase();
-                            break;
-                        }
                         // fallthrough
                     case 3:
                         genSwitchVar();
@@ -1405,10 +1376,6 @@ public:
             if (ops.size() < 2 || !(ops[ops.size() - 1].type == OP_BALLOT ||
                                     (ops[ops.size() - 1].type == OP_STORE && ops[ops.size() - 2].type == OP_BALLOT)))
             {
-                // do a store along with each ballot, so we can correlate where
-                // the ballot came from
-                if (caseDef.testType != TT_MAXIMAL)
-                    ops.push_back({OP_STORE, (uint32_t)ops.size() + storeBase});
                 ops.push_back({OP_BALLOT, 0});
             }
         }
@@ -1418,9 +1385,7 @@ public:
             if (ops.size() < 2 || !(ops[ops.size() - 1].type == OP_STORE ||
                                     (ops[ops.size() - 1].type == OP_BALLOT && ops[ops.size() - 2].type == OP_STORE)))
             {
-                // SUCF does a store with every ballot. Don't bloat the code by adding more.
-                if (caseDef.testType == TT_MAXIMAL)
-                    ops.push_back({OP_STORE, (uint32_t)ops.size() + storeBase});
+                ops.push_back({OP_STORE, (uint32_t)ops.size() + storeBase});
             }
         }
 
@@ -1435,23 +1400,9 @@ public:
     {
         std::vector<tcu::UVec4> ref;
 
-        do
-        {
-            ops.clear();
-            while ((int32_t)ops.size() < minCount)
-                pickOP(1);
-
-            // Retry until the program has some UCF results in it
-            if (caseDef.isUCF())
-            {
-                // Simulate for all subgroup sizes, to determine whether OP_BALLOTs are nonuniform
-                for (int32_t subgroupSize = 4; subgroupSize <= 128; subgroupSize *= 2)
-                {
-                    //simulate(true, subgroupSize, ref);
-                    execute(watchDog, true, subgroupSize, 0u, invocationStride, ref, log);
-                }
-            }
-        } while (caseDef.isUCF() && !hasUCF());
+        ops.clear();
+        while ((int32_t)ops.size() < minCount)
+            pickOP(1);
     }
 
     void printIndent(std::stringstream &css)
@@ -1523,47 +1474,43 @@ public:
     {
     };
 
-    virtual std::string getPartitionBallotText()
+    virtual std::string getPartitionBallotTextHlsl()
     {
-        return "subgroupBallot(true)";
+        return "WaveActiveBallot(true)";
     }
 
-    virtual void printIfLocalInvocationIndex(std::stringstream &css, add_cref<FlowState> flow)
+    virtual void printIfLocalInvocationIndexHlsl(std::stringstream &css, add_cref<FlowState> flow)
     {
         printIndent(css);
-        css << "if (gl_LocalInvocationIndex >= inputA.a[0x" << std::hex << flow.ops[flow.opsIndex].value << "]) {\n";
+        css << "if (gIndex >= inputA[0x" << std::hex << flow.ops[flow.opsIndex].value << "]) {\n";
     }
 
-    virtual void printStore(std::stringstream &css, add_cref<FlowState> flow)
+    virtual void printStoreHlsl(std::stringstream &css, add_cref<FlowState> flow)
     {
         printIndent(css);
-        css << "outputC.loc[gl_LocalInvocationIndex]++;\n";
+        css << "outputC[gIndex]++;\n";
         printIndent(css);
-        css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex].x = 0x" << std::hex
+        css << "outputB[(outLoc++)*invocationStride + gIndex].x = 0x" << std::hex
             << flow.ops[flow.opsIndex].value << ";\n";
     }
 
-    virtual void printBallot(std::stringstream &css, add_cref<FlowState>, bool endWithSemicolon = false)
+    virtual void printBallotHlsl(std::stringstream &css, add_cref<FlowState>, bool endWithSemicolon = false)
     {
         printIndent(css);
 
-        css << "outputC.loc[gl_LocalInvocationIndex]++,";
+        css << "outputC[gIndex]++,";
         // When inside loop(s), use partitionBallot rather than subgroupBallot to compute
         // a ballot, to make sure the ballot is "diverged enough". Don't do this for
         // subgroup_uniform_control_flow, since we only validate results that must be fully
         // reconverged.
-        if (loopNesting > 0 && caseDef.testType == TT_MAXIMAL)
+        if (loopNesting > 0)
         {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex] = " << getPartitionBallotText()
+            css << "outputB[(outLoc++)*invocationStride + gIndex] = " << getPartitionBallotTextHlsl()
                 << ".xy";
-        }
-        else if (caseDef.isElect())
-        {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex].x = elect()";
         }
         else
         {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex] = subgroupBallot(true).xy";
+            css << "outputB[(outLoc++)*invocationStride + gIndex] = WaveActiveBallot(true).xy";
         }
         if (endWithSemicolon)
         {
@@ -1571,7 +1518,7 @@ public:
         }
     }
 
-    void printCode(std::stringstream &functions, std::stringstream &main)
+    void printCodeHlsl(std::stringstream &functions, std::stringstream &main)
     {
         std::stringstream *css = &main;
         indent                 = 4;
@@ -1589,28 +1536,28 @@ public:
                 printIndent(*css);
                 if (ops[i].value == ~0ULL)
                 {
-                    // This equality test will always succeed, since inputA.a[i] == i
+                    // This equality test will always succeed, since inputA[i] == i
                     int idx = deRandom_getUint32(&rnd) % 4;
-                    *css << "if (inputA.a[" << idx << "] == " << idx << ") {\n";
+                    *css << "if (inputA[" << idx << "] == " << idx << ") {\n";
                 }
                 else
                 {
                     const tcu::UVec4 v(ops[i].bvalue);
-                    *css << std::hex << "if (testBit(uvec4("
+                    *css << std::hex << "if (testBit(uint4("
                          << "0x" << v.x() << ", "
                          << "0x" << v.y() << ", "
                          << "0x" << v.z() << ", "
-                         << "0x" << v.w() << std::dec << "), gl_SubgroupInvocationID)) {\n";
+                         << "0x" << v.w() << std::dec << "), WaveGetLaneIndex())) {\n";
                 }
                 indent += 4;
                 break;
             case OP_IF_LOOPCOUNT:
                 printIndent(*css);
-                *css << "if (gl_SubgroupInvocationID == loopIdx" << loopNesting - 1 << ") {\n";
+                *css << "if (WaveGetLaneIndex() == loopIdx" << loopNesting - 1 << ") {\n";
                 indent += 4;
                 break;
             case OP_IF_LOCAL_INVOCATION_INDEX:
-                printIfLocalInvocationIndex(*css, makeFlowState());
+                printIfLocalInvocationIndexHlsl(*css, makeFlowState());
                 indent += 4;
                 break;
             case OP_ELSE_MASK:
@@ -1627,16 +1574,16 @@ public:
                 *css << "}\n";
                 break;
             case OP_BALLOT:
-                printBallot(*css, makeFlowState(), true);
+                printBallotHlsl(*css, makeFlowState(), true);
                 break;
             case OP_STORE:
-                printStore(*css, makeFlowState());
+                printStoreHlsl(*css, makeFlowState());
                 break;
             case OP_BEGIN_FOR_VAR:
                 printIndent(*css);
                 *css << "for (int loopIdx" << loopNesting << " = 0;\n";
                 printIndent(*css);
-                *css << "         loopIdx" << loopNesting << " < gl_SubgroupInvocationID + 1;\n";
+                *css << "         loopIdx" << loopNesting << " < WaveGetLaneIndex() + 1;\n";
                 printIndent(*css);
                 *css << "         loopIdx" << loopNesting << "++) {\n";
                 indent += 4;
@@ -1652,7 +1599,7 @@ public:
                 printIndent(*css);
                 *css << "for (int loopIdx" << loopNesting << " = 0;\n";
                 printIndent(*css);
-                *css << "         loopIdx" << loopNesting << " < inputA.a[" << ops[i].value << "];\n";
+                *css << "         loopIdx" << loopNesting << " < inputA[" << ops[i].value << "];\n";
                 printIndent(*css);
                 *css << "         loopIdx" << loopNesting << "++) {\n";
                 indent += 4;
@@ -1668,7 +1615,7 @@ public:
                 printIndent(*css);
                 *css << "for (int loopIdx" << loopNesting << " = 0;;loopIdx" << loopNesting << "++,";
                 loopNesting++;
-                printBallot(*css, makeFlowState());
+                printBallotHlsl(*css, makeFlowState());
                 *css << ") {\n";
                 indent += 4;
                 break;
@@ -1695,7 +1642,7 @@ public:
                 loopNesting--;
                 indent -= 4;
                 printIndent(*css);
-                *css << "} while (loopIdx" << loopNesting << " < inputA.a[" << ops[(uint32_t)ops[i].value].value
+                *css << "} while (loopIdx" << loopNesting << " < inputA[" << ops[(uint32_t)ops[i].value].value
                      << "]);\n";
                 indent -= 4;
                 printIndent(*css);
@@ -1733,7 +1680,7 @@ public:
                 break;
             case OP_ELECT:
                 printIndent(*css);
-                *css << "if (subgroupElect()) {\n";
+                *css << "if (WaveIsFirstLane()) {\n";
                 indent += 4;
                 break;
             case OP_RETURN:
@@ -1773,17 +1720,17 @@ public:
                 if (ops[i].value == 0)
                 {
                     printIndent(*css);
-                    *css << "while (!subgroupElect()) {}\n";
+                    *css << "while (!WaveIsFirstLane()) {}\n";
                 }
                 else
                 {
                     printIndent(*css);
-                    *css << "if (inputA.a[0] == 12345) {\n";
+                    *css << "if (inputA[0] == 12345) {\n";
                     indent += 4;
                     printIndent(*css);
                     *css << "while (true) {\n";
                     indent += 4;
-                    printBallot(*css, makeFlowState(), true);
+                    printBallotHlsl(*css, makeFlowState(), true);
                     indent -= 4;
                     printIndent(*css);
                     *css << "}\n";
@@ -1794,12 +1741,12 @@ public:
                 break;
             case OP_SWITCH_UNIF_BEGIN:
                 printIndent(*css);
-                *css << "switch (inputA.a[" << ops[i].value << "]) {\n";
+                *css << "switch (inputA[" << ops[i].value << "]) {\n";
                 indent += 4;
                 break;
             case OP_SWITCH_VAR_BEGIN:
                 printIndent(*css);
-                *css << "switch (gl_SubgroupInvocationID & 3) {\n";
+                *css << "switch (WaveGetLaneIndex() & 3) {\n";
                 indent += 4;
                 break;
             case OP_SWITCH_LOOP_COUNT_BEGIN:
@@ -1889,21 +1836,6 @@ public:
             switch (ops[i].type)
             {
             case OP_BALLOT:
-                // Flag that this ballot is workgroup-nonuniform
-                if (caseDef.isWUCF() && activeMask.any() && !activeMask.all())
-                    ops[i].caseValue = 1;
-
-                if (caseDef.isSUCF())
-                {
-                    for (uint32_t id = 0; id < invocationStride; id += subgroupSize)
-                    {
-                        const Ballot subgroupMask = bitsetToBallot(activeMask, subgroupSize, id);
-                        // Flag that this ballot is subgroup-nonuniform
-                        if (subgroupMask != 0 && subgroupMask != fullSubgroupMask)
-                            ops[i].caseValue = 1;
-                    }
-                }
-
                 simulateBallot(countOnly, activeMask, primitiveID, i, outLoc, ref, log, prerequisites, logFailureCount,
                                (i > 0 ? ops[i - 1].type : OP_BALLOT), cmp);
                 break;
@@ -2238,16 +2170,6 @@ public:
         return maxLoc;
     }
 
-    bool hasUCF() const
-    {
-        for (int32_t i = 0; i < (int32_t)ops.size(); ++i)
-        {
-            if (ops[i].type == OP_BALLOT && ops[i].caseValue == 0)
-                return true;
-        }
-        return false;
-    }
-
 protected:
     virtual std::shared_ptr<Prerequisites> makePrerequisites(add_cref<std::vector<uint32_t>> outputP,
                                                              const uint32_t subgroupSize, const uint32_t fragmentStride,
@@ -2332,27 +2254,23 @@ public:
         }
     };
 
-    virtual void printBallot(add_ref<std::stringstream> css, add_cref<FlowState>,
+    virtual void printBallotHlsl(add_ref<std::stringstream> css, add_cref<FlowState>,
                              bool endWithSemicolon = false) override
     {
         printIndent(css);
 
-        css << "outputC.loc[gl_LocalInvocationIndex]++,";
+        css << "outputC[gIndex]++,";
         // When inside loop(s), use partitionBallot rather than subgroupBallot to compute
         // a ballot, to make sure the ballot is "diverged enough". Don't do this for
         // subgroup_uniform_control_flow, since we only validate results that must be fully
         // reconverged.
-        if (loopNesting > 0 && caseDef.testType == TT_MAXIMAL)
+        if (loopNesting > 0)
         {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex] = " << getPartitionBallotText();
-        }
-        else if (caseDef.isElect())
-        {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex].x = elect()";
+            css << "outputB[(outLoc++)*invocationStride + gIndex] = " << getPartitionBallotTextHlsl();
         }
         else
         {
-            css << "outputB.b[(outLoc++)*invocationStride + gl_LocalInvocationIndex] = subgroupBallot(true)";
+            css << "outputB[(outLoc++)*invocationStride + gIndex] = WaveActiveBallot(true)";
         }
         if (endWithSemicolon)
         {
@@ -2462,6 +2380,7 @@ public:
 
 private:
     CaseDef m_data;
+    void initProgramsHlsl(SourceCollections &programCollection) const;
 };
 
 void ReconvergenceTestCase::checkSupport(Context &context) const
@@ -2473,19 +2392,10 @@ void ReconvergenceTestCase::checkSupport(Context &context) const
     const vk::VkPhysicalDeviceSubgroupProperties &subgroupProperties = properties.first;
     const VkPhysicalDeviceLimits &limits                             = properties.second.properties.limits;
 
-    if (m_data.isElect() && !(subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT))
-        TCU_THROW(NotSupportedError, "VK_SUBGROUP_FEATURE_BASIC_BIT not supported");
-
-    if (!m_data.isElect() && !(subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT))
-        TCU_THROW(NotSupportedError, "VK_SUBGROUP_FEATURE_BALLOT_BIT not supported");
-
-    if (m_data.shaderStage == VK_SHADER_STAGE_COMPUTE_BIT)
+    if ((m_data.sizeX > limits.maxComputeWorkGroupSize[0]) || (m_data.sizeY > limits.maxComputeWorkGroupSize[1]) ||
+        ((m_data.sizeX * m_data.sizeY) > limits.maxComputeWorkGroupInvocations))
     {
-        if ((m_data.sizeX > limits.maxComputeWorkGroupSize[0]) || (m_data.sizeY > limits.maxComputeWorkGroupSize[1]) ||
-            ((m_data.sizeX * m_data.sizeY) > limits.maxComputeWorkGroupInvocations))
-        {
-            TCU_THROW(NotSupportedError, "compute workgroup count exceeds device limit");
-        }
+        TCU_THROW(NotSupportedError, "compute workgroup count exceeds device limit");
     }
 
     if (!(subgroupProperties.supportedStages & m_data.shaderStage))
@@ -2497,30 +2407,22 @@ void ReconvergenceTestCase::checkSupport(Context &context) const
         TCU_THROW(NotSupportedError, ss.str());
     }
 
-    // Both subgroup- AND workgroup-uniform tests are enabled by shaderSubgroupUniformControlFlow.
-    if (m_data.isUCF() && !context.getShaderSubgroupUniformControlFlowFeatures().shaderSubgroupUniformControlFlow)
-        TCU_THROW(NotSupportedError, "shaderSubgroupUniformControlFlow not supported");
-
-    if (m_data.testType == TT_MAXIMAL && !context.getShaderMaximalReconvergenceFeatures().shaderMaximalReconvergence)
+    if (!context.getShaderMaximalReconvergenceFeatures().shaderMaximalReconvergence)
         TCU_THROW(NotSupportedError, "shaderMaximalReconvergence not supported");
 }
 
 de::MovePtr<RandomProgram> ReconvergenceTestCase::selectProgram() const
 {
-    RandomProgram *programPtr(nullptr);
-    switch (m_data.shaderStage)
-    {
-    case VK_SHADER_STAGE_COMPUTE_BIT:
-        programPtr = new ComputeRandomProgram(m_data);
-        break;
-    default:
-        DE_ASSERT(0);
-    }
-    DE_ASSERT(programPtr);
+    RandomProgram *programPtr = new ComputeRandomProgram(m_data);
     return de::MovePtr<RandomProgram>(programPtr);
 }
 
 void ReconvergenceTestCase::initPrograms(SourceCollections &programCollection) const
+{
+    return initProgramsHlsl(programCollection);
+}
+
+void ReconvergenceTestCase::initProgramsHlsl(SourceCollections &programCollection) const
 {
     de::MovePtr<RandomProgram> program = selectProgram();
 
@@ -2528,48 +2430,17 @@ void ReconvergenceTestCase::initPrograms(SourceCollections &programCollection) c
 
     std::stringstream header, layout, globals, prologue, epilogue, aux;
 
-    header << "#version 450 core\n";
-    header << "#extension GL_KHR_shader_subgroup_ballot : enable\n";
-    header << "#extension GL_KHR_shader_subgroup_vote : enable\n";
-    header << "#extension GL_NV_shader_subgroup_partitioned : enable\n";
-    header << "#extension GL_EXT_subgroup_uniform_control_flow : enable\n";
-    if (m_data.testType == TT_MAXIMAL)
-    {
-        header << "#extension GL_EXT_maximal_reconvergence : require\n";
-    }
-    switch (m_data.shaderStage)
-    {
-    case VK_SHADER_STAGE_COMPUTE_BIT:
-        layout << "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;\n";
-        layout << "layout(set=0, binding=2) coherent buffer OutputC { uint loc[]; } outputC;\n";
-        layout << "layout(set=0, binding=1) coherent buffer OutputB { uvec4 b[]; } outputB;\n";
-        layout << "layout(set=0, binding=0) coherent buffer InputA  { uint  a[]; } inputA;\n";
-        break;
-    default:
-        DE_ASSERT(0);
-    }
+    header << "#define THREADS_X 7\n";
+    header << "#define THREADS_Y 13\n";
 
-    std::stringstream pushConstantLayout;
-    pushConstantLayout
-        << "layout(push_constant) uniform PC {\n"
-           "   // set to the real stride when writing out ballots, or zero when just counting\n"
-           "   int  invocationStride;\n"
-           "   // wildcard fields, for an example the dimensions of rendered area in the case of graphics shaders\n"
-           "   int  width;\n"
-           "   int  height;\n"
-           "   uint primitiveStride;\n"
-           "   uint subgroupStride;\n"
-           "   uint enableInvocationIndex;\n"
-           "};\n";
-    pushConstantLayout.flush();
-    layout << pushConstantLayout.str();
+    layout << "StructuredBuffer<uint> inputA : register(t0);\n";
+    layout << "RWStructuredBuffer<uint4> outputB : register(u1);\n";
+    layout << "RWStructuredBuffer<uint> outputC : register(u2);\n";
 
-    globals << "int outLoc = 0;\n";
-    globals << "bool testBit(uvec4 mask, uint bit) { return ((mask[bit / 32] >> (bit % 32)) & 1) != 0; }\n";
-    globals << "uint elect() { return int(subgroupElect()) + 1; }\n";
+    globals << "bool testBit(uint4 mask, uint bit) { return ((mask[bit / 32] >> (bit % 32)) & 1) != 0; }\n";
 
     std::stringstream css, functions, main;
-    program->printCode(functions, main);
+    program->printCodeHlsl(functions, main);
 
     css << header.str();
     css << layout.str();
@@ -2577,8 +2448,11 @@ void ReconvergenceTestCase::initPrograms(SourceCollections &programCollection) c
 
     css << functions.str() << "\n\n";
 
-    css << "void main()\n"
-        << (m_data.testType == TT_MAXIMAL ? "[[maximally_reconverges]]\n" : "") << "{\n";
+    css << "[numthreads(THREADS_X, THREADS_Y, 1)]\n";
+    css << "void main(uint gIndex : SV_GroupIndex)\n" << "{\n";
+    css << " " << "int outLoc = 0;\n";
+    // TODO: Check if it's okay to hardcode invocation stride.
+    css << " " << "int invocationStride = 91;\n";
 
     css << prologue.str() << "\n";
     css << main.str() << "\n\n";
@@ -2588,27 +2462,19 @@ void ReconvergenceTestCase::initPrograms(SourceCollections &programCollection) c
 
     const vk::ShaderBuildOptions buildOptions(programCollection.usedVulkanVersion, vk::SPIRV_VERSION_1_3, 0u);
 
-    auto &testingShader = programCollection.glslSources.add("test");
-    switch (m_data.shaderStage)
+    auto &testingShader = programCollection.hlslSources.add("test");
+    testingShader << glu::ComputeSource(css.str()) << buildOptions;
+    // log the generated shader
     {
-    case VK_SHADER_STAGE_COMPUTE_BIT:
-        testingShader << glu::ComputeSource(css.str()) << buildOptions;
-        break;
-    default:
-        DE_ASSERT(0);
+        tcu::TestLog &log = m_testCtx.getLog();
+        log << tcu::TestLog::Message << "Generated HLSL shader:\n"
+            << css.str() << tcu::TestLog::EndMessage;
     }
 }
 
 TestInstance *ReconvergenceTestCase::createInstance(Context &context) const
 {
-    switch (m_data.shaderStage)
-    {
-    case VK_SHADER_STAGE_COMPUTE_BIT:
-        return new ReconvergenceTestComputeInstance(context, m_data);
-    default:
-        DE_ASSERT(false);
-    }
-    return nullptr;
+    return new ReconvergenceTestComputeInstance(context, m_data);
 }
 
 uint32_t testNumber = 0;
@@ -2934,113 +2800,24 @@ qpTestResult_e ReconvergenceTestComputeInstance::calculateAndLogResult(const tcu
 
     uint32_t mismatchCount            = 0u;
     const uint32_t printMismatchCount = 5u;
-    if (m_data.testType == TT_MAXIMAL)
+    // With maximal reconvergence, we should expect the output to exactly match
+    // the reference.
+    for (uint32_t i = 0; i < maxLoc; ++i)
     {
-        // With maximal reconvergence, we should expect the output to exactly match
-        // the reference.
-        for (uint32_t i = 0; i < maxLoc; ++i)
+        const Ballot resultVal(result[i], subgroupSize);
+        const Ballot refVal(ref[i], subgroupSize);
+        if (resultVal != refVal)
         {
-            const Ballot resultVal(result[i], subgroupSize);
-            const Ballot refVal(ref[i], subgroupSize);
-            if (resultVal != refVal)
+            res = QP_TEST_RESULT_FAIL;
+            if (mismatchCount++ < printMismatchCount)
             {
-                res = QP_TEST_RESULT_FAIL;
-                if (mismatchCount++ < printMismatchCount)
-                {
-                    log << tcu::TestLog::Message << "Mismatch at " << i << "\nexpected: " << resultVal
-                        << "\n     got: " << refVal << tcu::TestLog::EndMessage;
-                }
-                else
-                    break;
+                log << tcu::TestLog::Message << "Mismatch at " << i << "\nexpected: " << resultVal
+                    << "\n     got: " << refVal << tcu::TestLog::EndMessage;
             }
-        }
-
-#if 0 // This log can be large and slow, ifdef it out by default
-        log << tcu::TestLog::Message << "subgroupSize:" << subgroupSize << ", invocationStride:" << invocationStride << ", maxLoc:" << shaderMaxLoc << tcu::TestLog::EndMessage;
-        uint32_t invMax = std::min(invocationStride, 50u);
-        for (uint32_t inv = 0; inv < invMax; ++inv)
-        {
-            auto ll = log << tcu::TestLog::Message;
-            ll << inv << ": ";
-            for (uint32_t loc = 0; loc < shaderMaxLoc; ++loc)
-            {
-                uint64_t entry = result[loc * invocationStride + inv];
-                ll << de::toString(loc) << ":" << tcu::toHex(entry) << ' ';
-            }
-            ll << tcu::TestLog::EndMessage;
-        }
-#endif
-
-        if (res != QP_TEST_RESULT_PASS)
-        {
-            for (uint32_t i = 0; i < maxLoc; ++i)
-            {
-#if 0
-                // This log can be large and slow, ifdef it out by default
-                const Ballot resultVal(result[i], subgroupSize);
-                const Ballot refVal(ref[i], subgroupSize);
-                log << tcu::TestLog::Message << "result " << i << "(" << (i / invocationStride) << ", " << (i % invocationStride) << "): " << resultVal << " ref " << refVal << (resultVal != refVal ? " different" : "") << tcu::TestLog::EndMessage;
-#endif
-            }
+            else
+                break;
         }
     }
-    else
-    {
-        DE_ASSERT(subgroupSize != 0);
-
-        Ballot fullMask = subgroupSizeToMask(subgroupSize, 0 /* ignored */);
-        // For subgroup_uniform_control_flow, we expect any fully converged outputs in the reference
-        // to have a corresponding fully converged output in the result. So walk through each lane's
-        // results, and for each reference value of fullMask, find a corresponding result value of
-        // fullMask where the previous value (OP_STORE) matches. That means these came from the same
-        // source location.
-        vector<uint32_t> firstFail(invocationStride, 0);
-        for (uint32_t lane = 0; lane < invocationStride; ++lane)
-        {
-            uint32_t resLoc = lane + invocationStride, refLoc = lane + invocationStride;
-            while (refLoc < maxLoc)
-            {
-                while (refLoc < maxLoc && ref[refLoc] != fullMask)
-                    refLoc += invocationStride;
-                if (refLoc >= maxLoc)
-                    break;
-
-                // For TT_SUCF_ELECT, when the reference result has a full mask, we expect lane 0 to be elected
-                // (a value of 2) and all other lanes to be not elected (a value of 1). For TT_SUCF_BALLOT, we
-                // expect a full mask. Search until we find the expected result with a matching store value in
-                // the previous result.
-                Ballot expectedResult = m_data.isElect() ? Ballot((lane % m_subgroupSize) == 0 ? 2 : 1) : fullMask;
-
-                while (resLoc < maxLoc && !(result[resLoc] == expectedResult &&
-                                            result[resLoc - invocationStride] == ref[refLoc - invocationStride]))
-                    resLoc += invocationStride;
-
-                // If we didn't find this output in the result, flag it as an error.
-                if (resLoc >= maxLoc)
-                {
-                    firstFail[lane] = refLoc;
-                    log << tcu::TestLog::Message << "lane " << lane << " first mismatch at " << firstFail[lane]
-                        << tcu::TestLog::EndMessage;
-                    res = QP_TEST_RESULT_FAIL;
-                    break;
-                }
-                refLoc += invocationStride;
-                resLoc += invocationStride;
-            }
-        }
-
-        if (res != QP_TEST_RESULT_PASS)
-        {
-            for (uint32_t i = 0; i < maxLoc; ++i)
-            {
-                // This log can be large and slow, ifdef it out by default
-#if 0
-                log << tcu::TestLog::Message << "result " << i << "(" << (i / invocationStride) << ", " << (i % invocationStride) << "): " << tcu::toHex(result[i]) << " ref " << tcu::toHex(ref[i]) << (i == firstFail[i % invocationStride] ? " first fail" : "") << tcu::TestLog::EndMessage;
-#endif
-            }
-        }
-    }
-
     return res;
 }
 
@@ -3055,111 +2832,77 @@ tcu::TestCaseGroup *createTests(tcu::TestContext &testCtx, const std::string &na
         const char *description;
     } TestGroupCase;
 
-    TestGroupCase ttCases[] = {
-        {TT_MAXIMAL, "maximal", "maximal"},
-    };
+    de::MovePtr<tcu::TestCaseGroup> ttGroup(
+        new tcu::TestCaseGroup(testCtx, "maximal", "maximal"));
 
-    std::pair<VkShaderStageFlagBits, const char *> const stTypes[]{
-        {VK_SHADER_STAGE_COMPUTE_BIT, "compute"},
-    };
+    de::MovePtr<tcu::TestCaseGroup> shaderGroup(new tcu::TestCaseGroup(testCtx, "compute", ""));
 
-    for (int ttNdx = 0; ttNdx < DE_LENGTH_OF_ARRAY(ttCases); ttNdx++)
+    for (uint32_t nNdx = 2; nNdx <= 6; nNdx++)
     {
-        de::MovePtr<tcu::TestCaseGroup> ttGroup(
-            new tcu::TestCaseGroup(testCtx, ttCases[ttNdx].name, ttCases[ttNdx].description));
+        de::MovePtr<tcu::TestCaseGroup> nestGroup(
+            new tcu::TestCaseGroup(testCtx, ("nesting" + de::toString(nNdx)).c_str(), ""));
 
-        for (int stNdx = 0; stNdx < DE_LENGTH_OF_ARRAY(stTypes); ++stNdx)
+        uint32_t seed = 0;
+
+        for (int sNdx = 0; sNdx < 8; sNdx++)
         {
-            // Only 'maximal' tests can process this loop when we are dealing with various kind of shaders,
-            if (stTypes[stNdx].first != VK_SHADER_STAGE_COMPUTE_BIT && ttCases[ttNdx].value != TT_MAXIMAL)
-                continue;
+            de::MovePtr<tcu::TestCaseGroup> seedGroup(
+                new tcu::TestCaseGroup(testCtx, de::toString(sNdx).c_str(), ""));
 
-            de::MovePtr<tcu::TestCaseGroup> shaderGroup(new tcu::TestCaseGroup(testCtx, stTypes[stNdx].second, ""));
-
-            uint32_t nNdx = 2;
-
-            for (/*uint32_t nNdx = 2*/; nNdx <= 6; nNdx++)
+            uint32_t numTests = 0;
+            switch (nNdx)
             {
-                de::MovePtr<tcu::TestCaseGroup> nestGroup(
-                    new tcu::TestCaseGroup(testCtx, ("nesting" + de::toString(nNdx)).c_str(), ""));
-
-                uint32_t seed = 0;
-
-                for (int sNdx = 0; sNdx < 8; sNdx++)
-                {
-                    de::MovePtr<tcu::TestCaseGroup> seedGroup(
-                        new tcu::TestCaseGroup(testCtx, de::toString(sNdx).c_str(), ""));
-
-                    uint32_t numTests = 0;
-                    switch (nNdx)
-                    {
-                    default:
-                        DE_ASSERT(0);
-                        // fallthrough
-                    case 2:
-                    case 3:
-                    case 4:
-                        numTests = 250;
-                        break;
-                    case 5:
-                        numTests = 100;
-                        break;
-                    case 6:
-                        numTests = 50;
-                        break;
-                    }
-
-                    if (ttCases[ttNdx].value != TT_MAXIMAL)
-                    {
-                        if (nNdx >= 5)
-                            continue;
-                    }
-
-                    for (uint32_t ndx = 0; ndx < numTests; ndx++)
-                    {
-                        uint32_t dim = 0u;
-                        DE_UNREF(dim);
-                        uint32_t sizeX = 0u;
-                        uint32_t sizeY = 0u;
-                        switch (stTypes[stNdx].first)
-                        {
-                        case VK_SHADER_STAGE_COMPUTE_BIT:
-                            // we want to test at least full subgroup
-                            // both are primary numbers
-                            sizeX = 7u;
-                            sizeY = 13u;
-                            break;
-                        default:
-                            DE_ASSERT(0);
-                        }
-                        CaseDef c = {
-                            stTypes[stNdx].first,           // VkShaderStageFlagBits    shaderStage
-                            (TestType)ttCases[ttNdx].value, // TestType testType;
-                            nNdx,                           // uint32_t maxNesting;
-                            seed,                           // uint32_t seed;
-                            sizeX,                          // uint32_t sizeX;
-                            sizeY                           // uint32_t sizeY;
-                        };
-                        // product of sizeX and sizeY must not exceed MAX_INVOCATIONS_ALL_TESTS
-                        DE_ASSERT(c.verify());
-                        seed++;
-
-                        bool isExperimentalTest = (ndx >= numTests / 5);
-
-                        if (createExperimental == isExperimentalTest)
-                            seedGroup->addChild(new ReconvergenceTestCase(testCtx, de::toString(ndx).c_str(), c));
-                    }
-                    if (!seedGroup->empty())
-                        nestGroup->addChild(seedGroup.release());
-                }
-                if (!nestGroup->empty())
-                    shaderGroup->addChild(nestGroup.release());
+            default:
+                DE_ASSERT(0);
+                // fallthrough
+            case 2:
+            case 3:
+            case 4:
+                numTests = 250;
+                break;
+            case 5:
+                numTests = 100;
+                break;
+            case 6:
+                numTests = 50;
+                break;
             }
-            if (!shaderGroup->empty())
-                ttGroup->addChild(shaderGroup.release());
+
+            for (uint32_t ndx = 0; ndx < numTests; ndx++)
+            {
+                uint32_t dim = 0u;
+                DE_UNREF(dim);
+                // we want to test at least full subgroup
+                // both are primary numbers
+                uint32_t sizeX = 7u;
+                uint32_t sizeY = 13u;
+                CaseDef c = {
+                    VK_SHADER_STAGE_COMPUTE_BIT,     // VkShaderStageFlagBits    shaderStage
+                    TT_MAXIMAL,                     // TestType testType;
+                    nNdx,                           // uint32_t maxNesting;
+                    seed,                           // uint32_t seed;
+                    sizeX,                          // uint32_t sizeX;
+                    sizeY                           // uint32_t sizeY;
+                };
+                // product of sizeX and sizeY must not exceed MAX_INVOCATIONS_ALL_TESTS
+                DE_ASSERT(c.verify());
+                seed++;
+
+                bool isExperimentalTest = (ndx >= numTests / 5);
+
+                if (createExperimental == isExperimentalTest)
+                    seedGroup->addChild(new ReconvergenceTestCase(testCtx, de::toString(ndx).c_str(), c));
+            }
+            if (!seedGroup->empty())
+                nestGroup->addChild(seedGroup.release());
         }
-        group->addChild(ttGroup.release());
+        if (!nestGroup->empty())
+            shaderGroup->addChild(nestGroup.release());
     }
+    if (!shaderGroup->empty())
+        ttGroup->addChild(shaderGroup.release());
+
+    group->addChild(ttGroup.release());
 
     return group.release();
 }
